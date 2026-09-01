@@ -151,6 +151,44 @@ pub struct InputFrame {
     pub data: Vec<u8>,
 }
 
+impl InputFrame {
+    /// Builds a frame from an already-decoded address item and the raw
+    /// connected data payload.
+    ///
+    /// Splitting decoding this way lets a receiver that serves several
+    /// connections on one socket read the address first, look up which
+    /// connection the datagram belongs to, and only then strip the framing
+    /// with that connection's own Run/Idle setting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the payload is shorter than the sequence count
+    /// and Run/Idle header it is supposed to carry.
+    pub fn from_parts(
+        address: SequencedAddress,
+        payload: &[u8],
+        run_idle_header: bool,
+    ) -> Result<Self> {
+        let header_len = usize::from(connection_size(0, run_idle_header));
+        if payload.len() < header_len {
+            return Err(ProtocolError::new(format!(
+                "Class 1 connected data payload too short: {} bytes, expected at least {header_len}",
+                payload.len()
+            )));
+        }
+
+        let mut sequence_count_bytes = [0u8; 2];
+        sequence_count_bytes.copy_from_slice(&payload[0..2]);
+
+        Ok(Self {
+            connection_id: address.connection_id,
+            sequence_number: address.sequence_number,
+            sequence_count: u16::from_le_bytes(sequence_count_bytes),
+            data: payload[header_len..].to_vec(),
+        })
+    }
+}
+
 /// Encodes an originator-to-target Class 1 datagram.
 ///
 /// `run_idle` supplies the 32-bit Run/Idle header when the connection's
@@ -197,6 +235,23 @@ pub fn encode_output_datagram(
 /// Returns an error when the item list is malformed, either required item is
 /// missing, or the connected data payload is shorter than its own framing.
 pub fn decode_input_datagram(datagram: &[u8], run_idle_header: bool) -> Result<InputFrame> {
+    let (address, payload) = decode_input_parts(datagram)?;
+    InputFrame::from_parts(address, &payload, run_idle_header)
+}
+
+/// Decodes a target-to-originator datagram as far as its address, returning
+/// the Sequenced Address Item and the raw connected data payload.
+///
+/// The payload still carries its sequence count and any Run/Idle header;
+/// [`InputFrame::from_parts`] strips those. A receiver serving several
+/// connections on one socket needs the split, because which framing to strip
+/// depends on which connection the address names.
+///
+/// # Errors
+///
+/// Returns an error when the item list is malformed or either required item
+/// is missing.
+pub fn decode_input_parts(datagram: &[u8]) -> Result<(SequencedAddress, Vec<u8>)> {
     let items = decode_item_list(datagram)?;
 
     let address_item = items
@@ -216,23 +271,7 @@ pub fn decode_input_datagram(datagram: &[u8], run_idle_header: bool) -> Result<I
             ProtocolError::new("Class 1 datagram has no Connected Data Item (0x00B1)".to_string())
         })?;
 
-    let header_len = usize::from(connection_size(0, run_idle_header));
-    if data_item.data.len() < header_len {
-        return Err(ProtocolError::new(format!(
-            "Class 1 connected data payload too short: {} bytes, expected at least {header_len}",
-            data_item.data.len()
-        )));
-    }
-
-    let mut sequence_count_bytes = [0u8; 2];
-    sequence_count_bytes.copy_from_slice(&data_item.data[0..2]);
-
-    Ok(InputFrame {
-        connection_id: address.connection_id,
-        sequence_number: address.sequence_number,
-        sequence_count: u16::from_le_bytes(sequence_count_bytes),
-        data: data_item.data[header_len..].to_vec(),
-    })
+    Ok((address, data_item.data.clone()))
 }
 
 /// Decodes a bare Common Packet Format item list, the framing a Class 1 UDP
@@ -415,6 +454,27 @@ mod tests {
         let error = decode_input_datagram(&datagram, false)
             .expect_err("a payload without a full sequence count is rejected");
         assert!(error.to_string().contains("too short"));
+    }
+
+    #[test]
+    fn input_parts_expose_the_address_before_the_framing_is_stripped() {
+        // What a receiver serving several connections does: read the address
+        // to learn which connection the datagram belongs to, then strip that
+        // connection's own framing.
+        let mut datagram = parse_hex("02 00 02 80 08 00 5D B6 7C 38 2A 00 00 00 B1 00 0C 00 07 00");
+        datagram.extend_from_slice(&parse_hex(CAPTURED_INSTANCE_104));
+
+        let (address, payload) = decode_input_parts(&datagram).expect("the parts decode");
+
+        assert_eq!(address.connection_id, 0x387C_B65D);
+        assert_eq!(address.sequence_number, 42);
+        assert_eq!(payload.len(), 12, "the payload keeps its sequence count");
+
+        let frame = InputFrame::from_parts(address, &payload, false).expect("the frame builds");
+        assert_eq!(
+            frame,
+            decode_input_datagram(&datagram, false).expect("decodes")
+        );
     }
 
     #[test]
