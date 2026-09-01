@@ -4,8 +4,14 @@ use bytes::{Buf, BytesMut};
 
 /// Common Industrial Protocol request and response codecs.
 pub mod cip;
+/// Class 1 cyclic implicit I/O datagram framing.
+pub mod class1;
+/// Connection Manager ForwardOpen and ForwardClose codecs.
+pub mod connection_manager;
 /// EtherNet/IP encapsulation packet codecs.
 pub mod encap;
+/// Logical EPath segment builders.
+pub mod epath;
 /// Logix value type codes and payload codecs.
 pub mod values;
 
@@ -50,3 +56,20 @@ pub trait Decode: Sized {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod test_support {
+    /// Parses whitespace-separated hex byte pairs into bytes, so wire
+    /// vectors read in tests the way a packet capture prints them.
+    pub fn parse_hex(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+
+        for field in text.split_whitespace() {
+            let byte = u8::from_str_radix(field, 16)
+                .unwrap_or_else(|_| panic!("`{field}` is not a hex byte"));
+            bytes.push(byte);
+        }
+
+        bytes
+    }
+}
