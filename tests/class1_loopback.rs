@@ -18,7 +18,8 @@ use tokio::sync::Mutex;
 
 use rust_ethernet_ip::EtherNetIpError;
 use rust_ethernet_ip::class1::{
-    Class1Config, Class1Connection, DirectSession, DirectionParameters, GET_ATTRIBUTE_SINGLE,
+    Class1Config, Class1Connection, Class1SocketHub, DirectSession, DirectionParameters,
+    GET_ATTRIBUTE_SINGLE,
 };
 use rust_ethernet_ip_protocol::class1::{SequencedAddress, decode_input_datagram};
 use rust_ethernet_ip_protocol::connection_manager::{ConnectionIdentity, assembly_connection_path};
@@ -39,6 +40,17 @@ const GRANTED_API_US: u32 = 50_000;
 /// Router bytes.
 type RequestLog = Arc<Mutex<Vec<Vec<u8>>>>;
 
+/// The connection ids one fake adapter grants, so several adapters in one
+/// test are told apart the way real couplers are.
+#[derive(Debug, Clone, Copy)]
+struct GrantedIds {
+    o2t: u32,
+    t2o: u32,
+    /// Byte the adapter stamps into the last position of every frame it
+    /// produces, so a test can prove which adapter a frame came from.
+    marker: u8,
+}
+
 /// A scripted adapter listening on loopback.
 struct FakeAdapter {
     tcp_address: SocketAddr,
@@ -47,8 +59,18 @@ struct FakeAdapter {
 }
 
 impl FakeAdapter {
-    /// Starts the fake and returns once both sockets are bound.
+    /// Starts the fake with the default granted ids.
     async fn start() -> Self {
+        Self::start_with_ids(GrantedIds {
+            o2t: GRANTED_O2T_ID,
+            t2o: GRANTED_T2O_ID,
+            marker: 0x08,
+        })
+        .await
+    }
+
+    /// Starts the fake and returns once both sockets are bound.
+    async fn start_with_ids(granted: GrantedIds) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("loopback TCP port binds");
@@ -69,13 +91,13 @@ impl FakeAdapter {
             while let Ok((stream, _peer)) = listener.accept().await {
                 let connection_requests = Arc::clone(&tcp_requests);
                 tokio::spawn(async move {
-                    serve_explicit_session(stream, connection_requests).await;
+                    serve_explicit_session(stream, connection_requests, granted).await;
                 });
             }
         });
 
         tokio::spawn(async move {
-            echo_implicit_io(udp_socket).await;
+            echo_implicit_io(udp_socket, granted).await;
         });
 
         Self {
@@ -102,7 +124,7 @@ impl FakeAdapter {
 }
 
 /// Answers encapsulated explicit requests until the peer disconnects.
-async fn serve_explicit_session(mut stream: TcpStream, requests: RequestLog) {
+async fn serve_explicit_session(mut stream: TcpStream, requests: RequestLog, granted: GrantedIds) {
     loop {
         let mut header = [0u8; 24];
         if stream.read_exact(&mut header).await.is_err() {
@@ -122,7 +144,7 @@ async fn serve_explicit_session(mut stream: TcpStream, requests: RequestLog) {
             REGISTER_SESSION => vec![0x01, 0x00, 0x00, 0x00],
             SEND_RR_DATA => {
                 let request = unwrap_unconnected_data_item(&body);
-                let reply = build_service_reply(&request);
+                let reply = build_service_reply(&request, granted);
                 requests.lock().await.push(request);
                 wrap_unconnected_data_item(&reply)
             }
@@ -178,15 +200,15 @@ fn wrap_unconnected_data_item(reply: &[u8]) -> Vec<u8> {
 }
 
 /// Builds a Message Router reply for one request.
-fn build_service_reply(request: &[u8]) -> Vec<u8> {
+fn build_service_reply(request: &[u8], granted: GrantedIds) -> Vec<u8> {
     let service = request[0];
     let mut reply = vec![service | 0x80, 0x00];
 
     match service {
         FORWARD_OPEN => {
             reply.extend_from_slice(&[0x00, 0x00]); // success, no extended status
-            reply.extend_from_slice(&GRANTED_O2T_ID.to_le_bytes());
-            reply.extend_from_slice(&GRANTED_T2O_ID.to_le_bytes());
+            reply.extend_from_slice(&granted.o2t.to_le_bytes());
+            reply.extend_from_slice(&granted.t2o.to_le_bytes());
             reply.extend_from_slice(&0x5678u16.to_le_bytes());
             reply.extend_from_slice(&0xC0DEu16.to_le_bytes());
             reply.extend_from_slice(&0x1234_5678u32.to_le_bytes());
@@ -218,7 +240,7 @@ fn build_service_reply(request: &[u8]) -> Vec<u8> {
 }
 
 /// Echoes one Class 1 input frame back for every output datagram received.
-async fn echo_implicit_io(socket: UdpSocket) {
+async fn echo_implicit_io(socket: UdpSocket, granted: GrantedIds) {
     let mut buffer = vec![0u8; 1500];
     let mut sequence: u32 = 0;
 
@@ -235,10 +257,21 @@ async fn echo_implicit_io(socket: UdpSocket) {
         }
 
         sequence = sequence.wrapping_add(1);
-        let payload: Vec<u8> = vec![0x88, 0x2D, 0x03, 0x00, 0x03, 0x00, 0x03, 0x00, 0x00, 0x08];
+        let payload: Vec<u8> = vec![
+            0x88,
+            0x2D,
+            0x03,
+            0x00,
+            0x03,
+            0x00,
+            0x03,
+            0x00,
+            0x00,
+            granted.marker,
+        ];
 
         let reply = rust_ethernet_ip_protocol::class1::encode_output_datagram(
-            SequencedAddress::new(GRANTED_T2O_ID, sequence),
+            SequencedAddress::new(granted.t2o, sequence),
             sequence as u16,
             None,
             &payload,
@@ -411,5 +444,185 @@ async fn class1_connection_reads_objects_while_cyclic_data_flows() {
     assert_eq!(
         adapter.received_services().await,
         vec![FORWARD_OPEN, GET_ATTRIBUTE_SINGLE]
+    );
+}
+
+/// Builds a config pointing at one adapter, routed through a shared hub.
+/// The hub owns the socket, so the local port in the config is unused.
+fn config_for(adapter: &FakeAdapter, seed: u32) -> Class1Config {
+    let mut config = Class1Config::new(
+        adapter.tcp_address,
+        assembly_connection_path(102, 104),
+        DirectionParameters::new(50_000, 1, true),
+        DirectionParameters::new(50_000, 10, false),
+        ConnectionIdentity::from_seed(0xC0DE, seed),
+    );
+    config.peer_udp_port = adapter.udp_port;
+    config
+}
+
+/// Polls until `condition` holds, so a test never depends on how quickly the
+/// hub's receive task is scheduled.
+async fn wait_until(mut condition: impl FnMut() -> bool) -> bool {
+    for _ in 0..200 {
+        if condition() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    condition()
+}
+
+#[tokio::test]
+async fn two_connections_share_one_hub_and_see_only_their_own_frames() {
+    // Two couplers, each granting its own connection ids and stamping its
+    // own marker byte — the situation a single socket per connection cannot
+    // serve, because both would want the same local port.
+    let first_adapter = FakeAdapter::start_with_ids(GrantedIds {
+        o2t: 0x8001_0001,
+        t2o: 0x1111_1111,
+        marker: 0xA1,
+    })
+    .await;
+    let second_adapter = FakeAdapter::start_with_ids(GrantedIds {
+        o2t: 0x8001_0002,
+        t2o: 0x2222_2222,
+        marker: 0xB2,
+    })
+    .await;
+
+    let hub = Class1SocketHub::bind(0).await.expect("the hub binds");
+
+    let mut first =
+        Class1Connection::open_with_hub(config_for(&first_adapter, 0x1111), hub.handle())
+            .await
+            .expect("the first connection opens");
+    let mut second =
+        Class1Connection::open_with_hub(config_for(&second_adapter, 0x2222), hub.handle())
+            .await
+            .expect("the second connection opens");
+
+    assert_eq!(first.t2o_connection_id(), 0x1111_1111);
+    assert_eq!(second.t2o_connection_id(), 0x2222_2222);
+    assert_eq!(hub.registered_connection_count(), 2);
+
+    // Both connections send on the one shared socket, so both adapters
+    // answer to the same local port — interleaved on the wire.
+    for _ in 0..3 {
+        first.send_output(&[0x01]).await.expect("first sends");
+        second.send_output(&[0x02]).await.expect("second sends");
+    }
+
+    let first_frame = first
+        .receive_input(Duration::from_secs(5))
+        .await
+        .expect("the first receive succeeds")
+        .expect("the first connection gets a frame");
+    let second_frame = second
+        .receive_input(Duration::from_secs(5))
+        .await
+        .expect("the second receive succeeds")
+        .expect("the second connection gets a frame");
+
+    assert_eq!(first_frame.connection_id, 0x1111_1111);
+    assert_eq!(
+        first_frame.data[9], 0xA1,
+        "the first connection must only see the first adapter's frames"
+    );
+
+    assert_eq!(second_frame.connection_id, 0x2222_2222);
+    assert_eq!(
+        second_frame.data[9], 0xB2,
+        "the second connection must only see the second adapter's frames"
+    );
+
+    assert_eq!(
+        hub.unmatched_datagram_count(),
+        0,
+        "every datagram belonged to a registered connection"
+    );
+
+    first.close().await.expect("the first closes");
+    second.close().await.expect("the second closes");
+    assert_eq!(hub.registered_connection_count(), 0);
+}
+
+#[tokio::test]
+async fn a_datagram_for_an_unregistered_connection_is_dropped_and_counted() {
+    let adapter = FakeAdapter::start_with_ids(GrantedIds {
+        o2t: 0x8001_0003,
+        t2o: 0x3333_3333,
+        marker: 0xC3,
+    })
+    .await;
+
+    let hub = Class1SocketHub::bind(0).await.expect("the hub binds");
+    let hub_port = hub
+        .local_addr()
+        .expect("the hub address is readable")
+        .port();
+
+    let mut connection =
+        Class1Connection::open_with_hub(config_for(&adapter, 0x3333), hub.handle())
+            .await
+            .expect("the connection opens");
+
+    // A stray producer — a coupler still sending on a connection this host
+    // has closed, say — aimed at the shared port with an id nobody claims.
+    let stray = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("the stray socket binds");
+    let stray_datagram = rust_ethernet_ip_protocol::class1::encode_output_datagram(
+        SequencedAddress::new(0xDEAD_BEEF, 1),
+        1,
+        None,
+        &[0xFF; 10],
+    );
+    stray
+        .send_to(&stray_datagram, format!("127.0.0.1:{hub_port}"))
+        .await
+        .expect("the stray datagram sends");
+
+    assert!(
+        wait_until(|| hub.unmatched_datagram_count() >= 1).await,
+        "the stray datagram should have been counted as unmatched"
+    );
+
+    // The registered connection is undisturbed by the stray traffic.
+    connection
+        .send_output(&[0x00])
+        .await
+        .expect("the output sends");
+    let frame = connection
+        .receive_input(Duration::from_secs(5))
+        .await
+        .expect("the receive succeeds")
+        .expect("a frame arrives");
+
+    assert_eq!(frame.connection_id, 0x3333_3333);
+    assert_eq!(frame.data[9], 0xC3);
+    assert_eq!(hub.unmatched_datagram_count(), 1);
+    assert_eq!(hub.registered_connection_count(), 1);
+
+    connection.close().await.expect("the connection closes");
+}
+
+#[tokio::test]
+async fn dropping_a_connection_releases_its_hub_registration() {
+    let adapter = FakeAdapter::start().await;
+    let hub = Class1SocketHub::bind(0).await.expect("the hub binds");
+
+    {
+        let _connection =
+            Class1Connection::open_with_hub(config_for(&adapter, 0x4444), hub.handle())
+                .await
+                .expect("the connection opens");
+        assert_eq!(hub.registered_connection_count(), 1);
+    }
+
+    assert_eq!(
+        hub.registered_connection_count(),
+        0,
+        "a connection dropped without close() must not hold a routing slot"
     );
 }

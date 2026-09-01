@@ -13,6 +13,8 @@
 //! - [`DirectSession`] — explicit messaging with generic CIP objects.
 //! - [`Class1Connection`] — a cyclic implicit I/O connection, built on top of
 //!   a [`DirectSession`] that stays open for its lifetime.
+//! - [`Class1SocketHub`] — one shared implicit I/O socket serving several
+//!   connections at once.
 //!
 //! # Why explicit messages here are not wrapped in Unconnected Send
 //!
@@ -34,11 +36,15 @@
 //!
 //! Class 1 data flows on UDP port 2222 in both directions. A target decides
 //! where to send its produced data at ForwardOpen time and generally uses
-//! the well-known port, so [`Class1Config::local_udp_port`] defaults to
-//! 2222 rather than an ephemeral port. One consequence is that each
-//! [`Class1Connection`] holds its own socket bound to that port, so opening
-//! several at once on one host needs the port made distinct per connection,
-//! and only where the targets tolerate it.
+//! the well-known port, so [`Class1Config::local_udp_port`] defaults to 2222
+//! rather than an ephemeral port.
+//!
+//! That means every target on a host delivers to the same local port, and
+//! only one socket can hold it. Talking to more than one target therefore
+//! needs a [`Class1SocketHub`]: it binds the port once and routes each
+//! datagram to the right connection by the connection id in the datagram's
+//! Sequenced Address Item. [`Class1Connection::open`] is the single-target
+//! shortcut and simply keeps a hub of its own.
 //!
 //! # Example
 //!
@@ -80,12 +86,17 @@
 //! }
 //! ```
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use rust_ethernet_ip_protocol::cip::{CipRequest, CipResponse, SendDataRequest};
@@ -375,6 +386,12 @@ impl DirectSession {
     ///
     /// Returns an error when the notification cannot be written.
     pub async fn close(mut self) -> Result<()> {
+        self.send_unregister().await
+    }
+
+    /// Writes the UnRegisterSession notification without consuming the
+    /// session, for callers that cannot move out of themselves.
+    async fn send_unregister(&mut self) -> Result<()> {
         let mut packet = BytesMut::with_capacity(24);
         EncapsulationHeader::new(UNREGISTER_SESSION, 0, self.session_handle).encode(&mut packet);
         self.stream.write_all(&packet).await?;
@@ -493,6 +510,288 @@ impl DirectSession {
     }
 }
 
+/// One connection's routing entry inside a hub.
+#[derive(Debug)]
+struct Registration {
+    frames: watch::Sender<Option<InputFrame>>,
+    run_idle_header: bool,
+}
+
+/// State shared between a hub, its receive task, and every handle.
+#[derive(Debug)]
+struct HubState {
+    socket: Arc<UdpSocket>,
+    connections: Mutex<HashMap<u32, Registration>>,
+    unmatched_datagrams: AtomicU64,
+}
+
+/// One UDP socket shared by every Class 1 connection on this host, routing
+/// each inbound datagram to the connection it belongs to.
+///
+/// Targets send their produced data to the well-known implicit I/O port
+/// (2222) on the originator, so several targets all deliver to the same
+/// local port. Binding a socket per connection therefore does not work past
+/// the first one. The hub binds that port once and demultiplexes by the
+/// target-to-originator connection id in each datagram's Sequenced Address
+/// Item, which is unique per connection.
+///
+/// The hub owns the socket and a background receive task; connections hold
+/// [`Class1SocketHandle`]s. Dropping the hub stops the task, so keep it
+/// alive for as long as any connection using it.
+///
+/// # Example
+///
+/// ```no_run
+/// use rust_ethernet_ip::class1::{Class1Connection, Class1SocketHub};
+/// # use rust_ethernet_ip::class1::Class1Config;
+/// # async fn run(first: Class1Config, second: Class1Config) -> Result<(), Box<dyn std::error::Error>> {
+/// let hub = Class1SocketHub::bind(2222).await?;
+///
+/// let coupler_a = Class1Connection::open_with_hub(first, hub.handle()).await?;
+/// let coupler_b = Class1Connection::open_with_hub(second, hub.handle()).await?;
+/// # let _ = (coupler_a, coupler_b);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct Class1SocketHub {
+    state: Arc<HubState>,
+    receive_task: JoinHandle<()>,
+}
+
+impl Class1SocketHub {
+    /// Binds the given UDP port on every interface and starts routing.
+    ///
+    /// Pass 2222 for the well-known implicit I/O port, or 0 for an ephemeral
+    /// port when a target is known to send elsewhere, as in tests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the port cannot be bound.
+    pub async fn bind(port: u16) -> Result<Self> {
+        let socket = UdpSocket::bind(("0.0.0.0", port)).await?;
+        Ok(Self::from_socket(socket))
+    }
+
+    /// Binds a specific local address and starts routing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the address cannot be bound.
+    pub async fn bind_to(address: SocketAddr) -> Result<Self> {
+        let socket = UdpSocket::bind(address).await?;
+        Ok(Self::from_socket(socket))
+    }
+
+    fn from_socket(socket: UdpSocket) -> Self {
+        let state = Arc::new(HubState {
+            socket: Arc::new(socket),
+            connections: Mutex::new(HashMap::new()),
+            unmatched_datagrams: AtomicU64::new(0),
+        });
+
+        let receive_state = Arc::clone(&state);
+        let receive_task = tokio::spawn(async move {
+            route_inbound_datagrams(receive_state).await;
+        });
+
+        Self {
+            state,
+            receive_task,
+        }
+    }
+
+    /// Returns a handle connections use to send and to register.
+    #[must_use]
+    pub fn handle(&self) -> Class1SocketHandle {
+        Class1SocketHandle {
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    /// Returns the local address the shared socket is bound to.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the socket's address cannot be read.
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.state.socket.local_addr()?)
+    }
+
+    /// Returns how many datagrams arrived naming a connection id no
+    /// registered connection claims.
+    ///
+    /// A steadily rising count usually means a target is still producing on
+    /// a connection this host thinks it closed.
+    #[must_use]
+    pub fn unmatched_datagram_count(&self) -> u64 {
+        self.state.unmatched_datagrams.load(Ordering::Relaxed)
+    }
+
+    /// Returns how many connections are currently registered for routing.
+    #[must_use]
+    pub fn registered_connection_count(&self) -> usize {
+        match self.state.connections.lock() {
+            Ok(connections) => connections.len(),
+            Err(poisoned) => poisoned.into_inner().len(),
+        }
+    }
+}
+
+impl Drop for Class1SocketHub {
+    fn drop(&mut self) {
+        self.receive_task.abort();
+    }
+}
+
+/// A cloneable handle to a [`Class1SocketHub`]'s shared socket.
+#[derive(Debug, Clone)]
+pub struct Class1SocketHandle {
+    state: Arc<HubState>,
+}
+
+impl Class1SocketHandle {
+    /// Sends one datagram to a target over the shared socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the socket fails.
+    pub async fn send_to(&self, peer: SocketAddr, datagram: &[u8]) -> Result<()> {
+        self.state.socket.send_to(datagram, peer).await?;
+        Ok(())
+    }
+
+    /// Routes datagrams carrying `t2o_connection_id` to the returned
+    /// receiver, stripping `run_idle_header` bytes from each payload.
+    ///
+    /// Registering an id that is already registered replaces the previous
+    /// entry, which orphans the earlier receiver.
+    #[must_use]
+    pub fn register(&self, t2o_connection_id: u32, run_idle_header: bool) -> Class1FrameReceiver {
+        let (sender, receiver) = watch::channel(None);
+
+        let mut connections = match self.state.connections.lock() {
+            Ok(connections) => connections,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        connections.insert(
+            t2o_connection_id,
+            Registration {
+                frames: sender,
+                run_idle_header,
+            },
+        );
+
+        Class1FrameReceiver { frames: receiver }
+    }
+
+    /// Stops routing datagrams for a connection id.
+    pub fn unregister(&self, t2o_connection_id: u32) {
+        let mut connections = match self.state.connections.lock() {
+            Ok(connections) => connections,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        connections.remove(&t2o_connection_id);
+    }
+
+    /// Returns how many connections are currently registered for routing.
+    #[must_use]
+    pub fn registered_connection_count(&self) -> usize {
+        match self.state.connections.lock() {
+            Ok(connections) => connections.len(),
+            Err(poisoned) => poisoned.into_inner().len(),
+        }
+    }
+
+    /// Returns the local address the shared socket is bound to.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the socket's address cannot be read.
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.state.socket.local_addr()?)
+    }
+}
+
+/// One connection's stream of input frames from a hub.
+///
+/// The channel holds the latest frame only: a slow reader sees the newest
+/// values rather than a backlog of stale ones, which is what cyclic process
+/// data wants. A frame overwritten before it was read is simply skipped, and
+/// the sequence number on each frame lets a caller measure that.
+#[derive(Debug)]
+pub struct Class1FrameReceiver {
+    frames: watch::Receiver<Option<InputFrame>>,
+}
+
+impl Class1FrameReceiver {
+    /// Waits up to `wait` for the next frame this connection has not seen.
+    ///
+    /// Returns `None` when nothing new arrived in time, or when the hub has
+    /// shut down.
+    pub async fn receive(&mut self, wait: Duration) -> Option<InputFrame> {
+        match timeout(wait, self.frames.changed()).await {
+            Ok(Ok(())) => self.frames.borrow_and_update().clone(),
+            // The hub was dropped, so no further frames can arrive.
+            Ok(Err(_)) => None,
+            Err(_) => None,
+        }
+    }
+}
+
+/// Reads the shared socket forever, handing each datagram to the connection
+/// its address item names.
+async fn route_inbound_datagrams(state: Arc<HubState>) {
+    let mut buffer = vec![0u8; MAX_DATAGRAM_LEN];
+
+    loop {
+        let received = match state.socket.recv_from(&mut buffer).await {
+            Ok((length, _source)) => length,
+            Err(error) => {
+                tracing::debug!(%error, "Class 1 socket receive failed, stopping the hub");
+                return;
+            }
+        };
+
+        let (address, payload) = match class1::decode_input_parts(&buffer[..received]) {
+            Ok(parts) => parts,
+            Err(error) => {
+                tracing::debug!(%error, "skipping undecodable Class 1 datagram");
+                continue;
+            }
+        };
+
+        // Look up the connection and build the frame while holding the lock,
+        // so the run/idle setting used is the registered one. No await here,
+        // and `send` on a watch channel never blocks.
+        let connections = match state.connections.lock() {
+            Ok(connections) => connections,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        let Some(registration) = connections.get(&address.connection_id) else {
+            drop(connections);
+            state.unmatched_datagrams.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(
+                connection_id = format_args!("0x{:08X}", address.connection_id),
+                "dropping Class 1 datagram for an unregistered connection"
+            );
+            continue;
+        };
+
+        match InputFrame::from_parts(address, &payload, registration.run_idle_header) {
+            Ok(frame) => {
+                // Ignoring the result: a closed receiver only means the
+                // connection went away, and unregistration handles that.
+                let _ = registration.frames.send(Some(frame));
+            }
+            Err(error) => {
+                tracing::debug!(%error, "skipping malformed Class 1 payload");
+            }
+        }
+    }
+}
+
 /// A live Class 1 cyclic implicit I/O connection.
 ///
 /// The explicit session that opened the connection stays open for its
@@ -506,7 +805,11 @@ impl DirectSession {
 #[derive(Debug)]
 pub struct Class1Connection {
     session: DirectSession,
-    socket: UdpSocket,
+    socket: Class1SocketHandle,
+    frames: Class1FrameReceiver,
+    /// Set only when [`Class1Connection::open`] created a hub for this one
+    /// connection; held so its receive task lives as long as the connection.
+    owned_hub: Option<Class1SocketHub>,
     peer: SocketAddr,
     connection_path: Vec<u8>,
     identity: ConnectionIdentity,
@@ -516,22 +819,52 @@ pub struct Class1Connection {
     o2t_api_us: u32,
     t2o_api_us: u32,
     o2t_run_idle_header: bool,
-    t2o_run_idle_header: bool,
     o2t_data_size: u16,
     sequence_number: u32,
     sequence_count: u16,
 }
 
+impl Drop for Class1Connection {
+    fn drop(&mut self) {
+        // A connection dropped without close() must still stop consuming a
+        // routing slot on a shared hub.
+        self.socket.unregister(self.t2o_connection_id);
+    }
+}
+
 impl Class1Connection {
-    /// Registers a session, opens the connection with a ForwardOpen, and
-    /// binds the local implicit I/O socket.
+    /// Opens a connection that owns its own socket.
+    ///
+    /// Binds [`Class1Config::local_udp_port`] for this connection alone. Use
+    /// [`Self::open_with_hub`] instead when a host talks to more than one
+    /// target, because every target sends to the same well-known local port
+    /// and only one socket can hold it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the local UDP port cannot be bound, the session
+    /// cannot be registered, the target refuses the ForwardOpen, or the
+    /// reply cannot be decoded.
+    pub async fn open(config: Class1Config) -> Result<Self> {
+        let hub = Class1SocketHub::bind(config.local_udp_port).await?;
+        let mut connection = Self::open_with_hub(config, hub.handle()).await?;
+        connection.owned_hub = Some(hub);
+        Ok(connection)
+    }
+
+    /// Opens a connection that shares a hub's socket with other connections.
+    ///
+    /// The hub owns the socket, so [`Class1Config::local_udp_port`] is
+    /// ignored. The hub must outlive the connection.
+    ///
+    /// Routing starts once the target has granted a connection id, which is
+    /// the earliest moment that id is known.
     ///
     /// # Errors
     ///
     /// Returns an error when the session cannot be registered, the target
-    /// refuses the ForwardOpen, the reply cannot be decoded, or the local
-    /// UDP port cannot be bound.
-    pub async fn open(config: Class1Config) -> Result<Self> {
+    /// refuses the ForwardOpen, or the reply cannot be decoded.
+    pub async fn open_with_hub(config: Class1Config, socket: Class1SocketHandle) -> Result<Self> {
         let mut session = DirectSession::connect(config.address).await?;
 
         let mut parameters = ForwardOpenParameters::new(
@@ -559,12 +892,14 @@ impl Class1Connection {
             "Class 1 connection open"
         );
 
-        let socket = UdpSocket::bind(("0.0.0.0", config.local_udp_port)).await?;
+        let frames = socket.register(reply.t2o_connection_id, config.t2o.run_idle_header);
         let peer = SocketAddr::new(config.address.ip(), config.peer_udp_port);
 
         Ok(Self {
             session,
             socket,
+            frames,
+            owned_hub: None,
             peer,
             connection_path: config.connection_path,
             identity: config.identity,
@@ -574,7 +909,6 @@ impl Class1Connection {
             o2t_api_us: reply.o2t_api_us,
             t2o_api_us: reply.t2o_api_us,
             o2t_run_idle_header: config.o2t.run_idle_header,
-            t2o_run_idle_header: config.t2o.run_idle_header,
             o2t_data_size: config.o2t.data_size,
             sequence_number: 0,
             sequence_count: 0,
@@ -615,53 +949,28 @@ impl Class1Connection {
             data,
         );
 
-        self.socket.send_to(&datagram, self.peer).await?;
+        self.socket.send_to(self.peer, &datagram).await?;
         Ok(())
     }
 
-    /// Waits up to `wait` for one input datagram on this connection.
+    /// Waits up to `wait` for the next input frame on this connection.
     ///
-    /// Returns `Ok(None)` when nothing for this connection arrived in time.
-    /// Datagrams carrying another connection's id are discarded and the wait
-    /// continues, so a socket shared with other traffic still yields only
-    /// this connection's frames.
+    /// Returns `Ok(None)` when nothing new arrived in time. Frames for other
+    /// connections sharing the socket never appear here: the hub routes by
+    /// connection id before this is reached.
+    ///
+    /// Only the newest frame is held, so a caller reading more slowly than
+    /// the target produces sees the freshest values rather than a backlog.
+    /// Datagrams that cannot be decoded are logged and dropped by the hub,
+    /// since a cyclic connection should ride out one bad frame.
     ///
     /// # Errors
     ///
-    /// Returns an error when the socket fails. A datagram that cannot be
-    /// decoded is logged and skipped rather than failing the call, since a
-    /// cyclic connection should ride out one malformed frame.
+    /// Returns `Ok(None)` rather than an error in every ordinary case. The
+    /// `Result` is kept so a future transport failure can surface here
+    /// without a breaking signature change.
     pub async fn receive_input(&mut self, wait: Duration) -> Result<Option<InputFrame>> {
-        let deadline = Instant::now() + wait;
-        let mut buffer = vec![0u8; MAX_DATAGRAM_LEN];
-
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Ok(None);
-            }
-
-            let received = match timeout(deadline - now, self.socket.recv_from(&mut buffer)).await {
-                Ok(Ok((length, _source))) => length,
-                Ok(Err(error)) => return Err(EtherNetIpError::Io(error)),
-                Err(_) => return Ok(None),
-            };
-
-            match class1::decode_input_datagram(&buffer[..received], self.t2o_run_idle_header) {
-                Ok(frame) => {
-                    if frame.connection_id == self.t2o_connection_id {
-                        return Ok(Some(frame));
-                    }
-                    tracing::trace!(
-                        connection_id = format_args!("0x{:08X}", frame.connection_id),
-                        "discarding Class 1 datagram for another connection"
-                    );
-                }
-                Err(error) => {
-                    tracing::debug!(%error, "skipping undecodable Class 1 datagram");
-                }
-            }
-        }
+        Ok(self.frames.receive(wait).await)
     }
 
     /// Returns the connection id the target assigned to outgoing data.
@@ -701,7 +1010,7 @@ impl Class1Connection {
     ///
     /// Returns an error when the socket's address cannot be read.
     pub fn local_addr(&self) -> Result<SocketAddr> {
-        Ok(self.socket.local_addr()?)
+        self.socket.local_addr()
     }
 
     /// Borrows the explicit session that opened this connection, for reading
@@ -738,9 +1047,14 @@ impl Class1Connection {
             .send_checked_request(FORWARD_CLOSE, &path, &body)
             .await;
 
+        // Stop routing for this connection whatever the close returned, so a
+        // target that keeps producing is counted as unmatched rather than
+        // filling a channel nobody reads.
+        self.socket.unregister(self.t2o_connection_id);
+
         // Unregister regardless, so a refused ForwardClose does not also
         // leak the TCP session.
-        let unregister_result = self.session.close().await;
+        let unregister_result = self.session.send_unregister().await;
 
         close_result?;
         unregister_result
