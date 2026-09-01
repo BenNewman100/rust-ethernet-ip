@@ -113,6 +113,9 @@ impl<S> EtherNetIpStream for S where S: AsyncRead + AsyncWrite + Unpin + Send {}
 
 /// Batch operation types and packet-grouping configuration.
 pub mod batch;
+/// Class 1 cyclic implicit I/O and direct explicit messaging for generic
+/// CIP devices such as remote-I/O adapters.
+pub mod class1;
 /// Async EtherNet/IP clients and high-level tag operations.
 pub mod client;
 /// Legacy production configuration models.

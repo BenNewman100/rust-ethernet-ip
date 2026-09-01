@@ -317,7 +317,8 @@ fn diagnostic_error_category(error: &EtherNetIpError) -> crate::ErrorCategory {
         | EtherNetIpError::InvalidString { .. } => crate::ErrorCategory::DataType,
         EtherNetIpError::ReadError { .. }
         | EtherNetIpError::WriteError { .. }
-        | EtherNetIpError::CipError { .. } => crate::ErrorCategory::CipProtocol,
+        | EtherNetIpError::CipError { .. }
+        | EtherNetIpError::CipStatus { .. } => crate::ErrorCategory::CipProtocol,
         EtherNetIpError::Protocol(message)
             if message.contains("route") || message.contains("Route") =>
         {

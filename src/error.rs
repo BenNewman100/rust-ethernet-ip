@@ -81,6 +81,24 @@ pub enum EtherNetIpError {
         message: String,
     },
 
+    /// A CIP service replied with a non-zero general status.
+    ///
+    /// Unlike [`EtherNetIpError::CipError`], this variant preserves the
+    /// service that failed and any extended status words the target
+    /// attached, which generic CIP objects use to explain *why* a service
+    /// was refused.
+    #[error(
+        "CIP service 0x{service:02X} failed with general status 0x{general_status:02X}, additional status {additional_status:04X?}"
+    )]
+    CipStatus {
+        /// The request service code that failed.
+        service: u8,
+        /// CIP general status code.
+        general_status: u8,
+        /// Extended status words, empty when the target attached none.
+        additional_status: Vec<u16>,
+    },
+
     /// String is too long for the PLC's string type
     #[error("String too long: max length is {max_length}, but got {actual_length}")]
     StringTooLong {

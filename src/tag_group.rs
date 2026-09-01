@@ -98,6 +98,9 @@ impl TagGroupFailureDiagnostic {
             EtherNetIpError::CipError { code, .. } => {
                 (TagGroupFailureCategory::PlcStatus, Some(*code))
             }
+            EtherNetIpError::CipStatus { general_status, .. } => {
+                (TagGroupFailureCategory::PlcStatus, Some(*general_status))
+            }
             EtherNetIpError::ReadError { status, .. }
             | EtherNetIpError::WriteError { status, .. } => {
                 (TagGroupFailureCategory::PlcStatus, Some(*status))

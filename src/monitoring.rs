@@ -494,6 +494,9 @@ impl ProductionMonitor {
                 status: code,
                 message,
             } => Self::classify_status_and_message(Some(*code), message),
+            EtherNetIpError::CipStatus { general_status, .. } => {
+                Self::classify_status_and_message(Some(*general_status), "")
+            }
             EtherNetIpError::Protocol(message)
             | EtherNetIpError::InvalidResponse { reason: message }
             | EtherNetIpError::Other(message)
