@@ -11,10 +11,33 @@
 //! This module provides both halves:
 //!
 //! - [`DirectSession`] — explicit messaging with generic CIP objects.
-//! - [`Class1Connection`] — a cyclic implicit I/O connection, built on top of
-//!   a [`DirectSession`] that stays open for its lifetime.
+//! - [`Class1Connection`] — a cyclic implicit I/O connection, negotiated over
+//!   a short-lived [`DirectSession`] and carried by UDP alone from then on.
 //! - [`Class1SocketHub`] — one shared implicit I/O socket serving several
 //!   connections at once.
+//!
+//! # Explicit sessions are ephemeral
+//!
+//! The TCP session is needed only to carry the ForwardOpen, the ForwardClose,
+//! and any explicit reads or writes. The Class 1 exchange itself is UDP with
+//! its own watchdog: it neither notices nor cares whether a TCP session is
+//! open, and a target keeps producing for as long as it keeps receiving.
+//!
+//! A session is also not something a target lets an originator hold idle. The
+//! encapsulation layer has an inactivity timeout — the TCP/IP Interface
+//! object's "Encapsulation Inactivity Timeout" attribute — after which the
+//! target closes a session that has carried nothing; two minutes is a common
+//! default. A session held from open to close, and touched only at those two
+//! moments, is therefore dead by the time the close needs it.
+//!
+//! [`Class1Connection`] consequently stores no session.
+//! [`Class1Connection::open_with_hub`] registers one for the ForwardOpen and
+//! unregisters it as soon as the connection is up;
+//! [`Class1Connection::close`] registers a fresh one for the ForwardClose.
+//! Callers with explicit work of their own at those moments — a settings check
+//! before the ForwardOpen, a readback before the ForwardClose — can supply the
+//! session instead through [`Class1Connection::open_over`] and
+//! [`Class1Connection::close_over`], so one session carries the whole step.
 //!
 //! # Why explicit messages here are not wrapped in Unconnected Send
 //!
@@ -386,12 +409,6 @@ impl DirectSession {
     ///
     /// Returns an error when the notification cannot be written.
     pub async fn close(mut self) -> Result<()> {
-        self.send_unregister().await
-    }
-
-    /// Writes the UnRegisterSession notification without consuming the
-    /// session, for callers that cannot move out of themselves.
-    async fn send_unregister(&mut self) -> Result<()> {
         let mut packet = BytesMut::with_capacity(24);
         EncapsulationHeader::new(UNREGISTER_SESSION, 0, self.session_handle).encode(&mut packet);
         self.stream.write_all(&packet).await?;
@@ -794,9 +811,13 @@ async fn route_inbound_datagrams(state: Arc<HubState>) {
 
 /// A live Class 1 cyclic implicit I/O connection.
 ///
-/// The explicit session that opened the connection stays open for its
-/// lifetime, so a caller can read and write the target's objects while
-/// cyclic data flows — see [`Self::session_mut`].
+/// No explicit session is held while the connection is up. The cyclic
+/// exchange runs on UDP and outlives any TCP session — see the
+/// [module documentation](self#explicit-sessions-are-ephemeral) — so
+/// opening and closing each register a session of their own for the one
+/// Connection Manager request they need, or run over one the caller supplies.
+/// To read or write the target's objects while cyclic data flows, open a
+/// [`DirectSession`] to the same target; the connection is unaffected.
 ///
 /// This type does not pace anything itself. A caller sends one output
 /// datagram per cycle at [`Self::o2t_api_us`] and reads inputs as they
@@ -804,12 +825,14 @@ async fn route_inbound_datagrams(state: Arc<HubState>) {
 /// its watchdog allows.
 #[derive(Debug)]
 pub struct Class1Connection {
-    session: DirectSession,
     socket: Class1SocketHandle,
     frames: Class1FrameReceiver,
     /// Set only when [`Class1Connection::open`] created a hub for this one
     /// connection; held so its receive task lives as long as the connection.
     owned_hub: Option<Class1SocketHub>,
+    /// The target's explicit-messaging address, where [`Class1Connection::close`]
+    /// registers the session that carries the ForwardClose.
+    target_address: SocketAddr,
     peer: SocketAddr,
     connection_path: Vec<u8>,
     identity: ConnectionIdentity,
@@ -857,8 +880,10 @@ impl Class1Connection {
     /// The hub owns the socket, so [`Class1Config::local_udp_port`] is
     /// ignored. The hub must outlive the connection.
     ///
-    /// Routing starts once the target has granted a connection id, which is
-    /// the earliest moment that id is known.
+    /// A session is registered with the target for the ForwardOpen and
+    /// unregistered once the connection is up; nothing about it is kept. Use
+    /// [`Self::open_over`] to run the ForwardOpen over a session already open
+    /// for other explicit work.
     ///
     /// # Errors
     ///
@@ -866,7 +891,40 @@ impl Class1Connection {
     /// refuses the ForwardOpen, or the reply cannot be decoded.
     pub async fn open_with_hub(config: Class1Config, socket: Class1SocketHandle) -> Result<Self> {
         let mut session = DirectSession::connect(config.address).await?;
+        let opened = Self::open_over(&mut session, config, socket).await;
 
+        // The connection is up (or refused) either way; the session has done
+        // its only job. Closing the TCP stream releases it on the target even
+        // if the notification itself cannot be written, so that failure is
+        // not worth failing an established connection over.
+        if let Err(error) = session.close().await {
+            tracing::debug!(%error, "UnRegisterSession after ForwardOpen failed");
+        }
+
+        opened
+    }
+
+    /// Opens a connection over a session the caller already holds, sharing a
+    /// hub's socket with other connections.
+    ///
+    /// This is [`Self::open_with_hub`] without the session it registers: the
+    /// ForwardOpen goes out on `session`, which the caller keeps and remains
+    /// responsible for closing. [`Class1Config::address`] is still recorded —
+    /// it names the UDP peer and is where [`Self::close`] connects — so it
+    /// should be the target `session` is connected to.
+    ///
+    /// Routing starts once the target has granted a connection id, which is
+    /// the earliest moment that id is known.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the target refuses the ForwardOpen or the reply
+    /// cannot be decoded.
+    pub async fn open_over(
+        session: &mut DirectSession,
+        config: Class1Config,
+        socket: Class1SocketHandle,
+    ) -> Result<Self> {
         let mut parameters = ForwardOpenParameters::new(
             config.connection_path.clone(),
             config.identity,
@@ -896,10 +954,10 @@ impl Class1Connection {
         let peer = SocketAddr::new(config.address.ip(), config.peer_udp_port);
 
         Ok(Self {
-            session,
             socket,
             frames,
             owned_hub: None,
+            target_address: config.address,
             peer,
             connection_path: config.connection_path,
             identity: config.identity,
@@ -1013,14 +1071,12 @@ impl Class1Connection {
         self.socket.local_addr()
     }
 
-    /// Borrows the explicit session that opened this connection, for reading
-    /// or writing the target's objects while cyclic data flows.
-    pub fn session_mut(&mut self) -> &mut DirectSession {
-        &mut self.session
-    }
-
-    /// Closes the connection with a ForwardClose, then unregisters the
-    /// session.
+    /// Closes the connection with a ForwardClose over a fresh session.
+    ///
+    /// A session is registered with the target for the one request and
+    /// unregistered afterwards. Use [`Self::close_over`] to send the
+    /// ForwardClose on a session already open for other explicit work, such
+    /// as a readback confirming the outputs before they are released.
     ///
     /// A target that is simply abandoned holds its last commanded outputs
     /// until its watchdog expires, and what happens then depends on how it
@@ -1029,9 +1085,32 @@ impl Class1Connection {
     ///
     /// # Errors
     ///
+    /// Returns an error when the target cannot be reached, or when the
+    /// ForwardClose fails or is refused. The session, once registered, is
+    /// unregistered either way; the connection stops receiving either way.
+    pub async fn close(self) -> Result<()> {
+        let mut session = DirectSession::connect(self.target_address).await?;
+        let close_result = self.close_over(&mut session).await;
+
+        // Unregister regardless, so a refused ForwardClose does not also
+        // leak the TCP session.
+        let unregister_result = session.close().await;
+
+        close_result?;
+        unregister_result
+    }
+
+    /// Closes the connection with a ForwardClose over a session the caller
+    /// already holds.
+    ///
+    /// The caller keeps `session` and remains responsible for closing it.
+    /// See [`Self::close`] for what to do before calling this.
+    ///
+    /// # Errors
+    ///
     /// Returns an error when the ForwardClose fails or is refused. The
-    /// session is unregistered either way.
-    pub async fn close(mut self) -> Result<()> {
+    /// connection stops receiving either way.
+    pub async fn close_over(self, session: &mut DirectSession) -> Result<()> {
         // The target has the serial number it echoed at open time on
         // record, so close against that rather than what was proposed.
         let identity = ConnectionIdentity {
@@ -1042,8 +1121,7 @@ impl Class1Connection {
         let body = parameters.to_bytes()?;
         let path = connection_manager::connection_manager_path();
 
-        let close_result = self
-            .session
+        let close_result = session
             .send_checked_request(FORWARD_CLOSE, &path, &body)
             .await;
 
@@ -1052,11 +1130,7 @@ impl Class1Connection {
         // filling a channel nobody reads.
         self.socket.unregister(self.t2o_connection_id);
 
-        // Unregister regardless, so a refused ForwardClose does not also
-        // leak the TCP session.
-        let unregister_result = self.session.send_unregister().await;
-
         close_result?;
-        unregister_result
+        Ok(())
     }
 }

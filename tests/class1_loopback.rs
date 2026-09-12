@@ -10,11 +10,13 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 
 use rust_ethernet_ip::EtherNetIpError;
 use rust_ethernet_ip::class1::{
@@ -51,11 +53,24 @@ struct GrantedIds {
     marker: u8,
 }
 
+/// Session bookkeeping the fake keeps, so a test can tell how many explicit
+/// sessions a lifecycle step opened and whether each was released.
+#[derive(Debug, Default)]
+struct SessionCounters {
+    /// TCP connections accepted on the explicit-messaging port.
+    accepted: AtomicUsize,
+    /// UnRegisterSession notifications received.
+    unregistered: AtomicUsize,
+}
+
 /// A scripted adapter listening on loopback.
 struct FakeAdapter {
     tcp_address: SocketAddr,
     udp_port: u16,
     requests: RequestLog,
+    sessions: Arc<SessionCounters>,
+    /// The accept loop, kept so a test can take the explicit port away.
+    accept_task: Option<JoinHandle<()>>,
 }
 
 impl FakeAdapter {
@@ -85,13 +100,23 @@ impl FakeAdapter {
             .port();
 
         let requests: RequestLog = Arc::new(Mutex::new(Vec::new()));
+        let sessions = Arc::new(SessionCounters::default());
 
         let tcp_requests = Arc::clone(&requests);
-        tokio::spawn(async move {
+        let tcp_sessions = Arc::clone(&sessions);
+        let accept_task = tokio::spawn(async move {
             while let Ok((stream, _peer)) = listener.accept().await {
+                tcp_sessions.accepted.fetch_add(1, Ordering::SeqCst);
                 let connection_requests = Arc::clone(&tcp_requests);
+                let connection_sessions = Arc::clone(&tcp_sessions);
                 tokio::spawn(async move {
-                    serve_explicit_session(stream, connection_requests, granted).await;
+                    serve_explicit_session(
+                        stream,
+                        connection_requests,
+                        connection_sessions,
+                        granted,
+                    )
+                    .await;
                 });
             }
         });
@@ -104,7 +129,33 @@ impl FakeAdapter {
             tcp_address,
             udp_port,
             requests,
+            sessions,
+            accept_task: Some(accept_task),
         }
+    }
+
+    /// Returns how many explicit sessions have been accepted so far.
+    fn accepted_session_count(&self) -> usize {
+        self.sessions.accepted.load(Ordering::SeqCst)
+    }
+
+    /// Returns how many UnRegisterSession notifications have arrived so far.
+    fn unregistered_session_count(&self) -> usize {
+        self.sessions.unregistered.load(Ordering::SeqCst)
+    }
+
+    /// Stops listening for explicit sessions, so further TCP connects to
+    /// `tcp_address` are refused. Sessions already accepted keep running,
+    /// and the UDP echo is untouched.
+    async fn stop_accepting_sessions(&mut self) {
+        let Some(accept_task) = self.accept_task.take() else {
+            return;
+        };
+
+        // Awaiting the aborted task guarantees the listener has been
+        // dropped, and with it the port, before the test goes on.
+        accept_task.abort();
+        let _ = accept_task.await;
     }
 
     /// Returns the service code of each explicit request received so far.
@@ -124,7 +175,12 @@ impl FakeAdapter {
 }
 
 /// Answers encapsulated explicit requests until the peer disconnects.
-async fn serve_explicit_session(mut stream: TcpStream, requests: RequestLog, granted: GrantedIds) {
+async fn serve_explicit_session(
+    mut stream: TcpStream,
+    requests: RequestLog,
+    sessions: Arc<SessionCounters>,
+    granted: GrantedIds,
+) {
     loop {
         let mut header = [0u8; 24];
         if stream.read_exact(&mut header).await.is_err() {
@@ -148,7 +204,10 @@ async fn serve_explicit_session(mut stream: TcpStream, requests: RequestLog, gra
                 requests.lock().await.push(request);
                 wrap_unconnected_data_item(&reply)
             }
-            UNREGISTER_SESSION => return,
+            UNREGISTER_SESSION => {
+                sessions.unregistered.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
             _ => return,
         };
 
@@ -424,6 +483,97 @@ async fn class1_connection_reports_no_frame_when_none_arrives() {
 }
 
 #[tokio::test]
+async fn class1_connection_releases_its_session_once_open() {
+    let adapter = FakeAdapter::start().await;
+
+    let mut connection = Class1Connection::open(bench_config(&adapter))
+        .await
+        .expect("the connection opens");
+
+    // The session that carried the ForwardOpen is unregistered as soon as
+    // the connection is up: a target closes an idle session after its
+    // inactivity timeout, so there is nothing to gain by holding it.
+    assert_eq!(adapter.accepted_session_count(), 1);
+    assert!(
+        wait_until(|| adapter.unregistered_session_count() == 1).await,
+        "the opening session should be unregistered once the connection is up"
+    );
+
+    // The cyclic exchange does not depend on that session in any way.
+    connection
+        .send_output(&[0x00])
+        .await
+        .expect("the output datagram sends");
+    let frame = connection
+        .receive_input(Duration::from_secs(5))
+        .await
+        .expect("the receive succeeds")
+        .expect("a frame arrives with no explicit session open");
+    assert_eq!(frame.connection_id, GRANTED_T2O_ID);
+}
+
+#[tokio::test]
+async fn class1_connection_closes_over_a_fresh_session() {
+    let adapter = FakeAdapter::start().await;
+
+    let connection = Class1Connection::open(bench_config(&adapter))
+        .await
+        .expect("the connection opens");
+    assert!(
+        wait_until(|| adapter.unregistered_session_count() == 1).await,
+        "the opening session should be gone before the close"
+    );
+
+    // With the opening session long gone — as it would be after a run
+    // longer than the target's inactivity timeout — the close still lands,
+    // on a session registered for the purpose.
+    connection.close().await.expect("the connection closes");
+
+    assert_eq!(
+        adapter.accepted_session_count(),
+        2,
+        "the ForwardClose should travel on a second, fresh session"
+    );
+    assert!(
+        wait_until(|| adapter.unregistered_session_count() == 2).await,
+        "the closing session should be unregistered too"
+    );
+    assert_eq!(
+        adapter.received_services().await,
+        vec![FORWARD_OPEN, FORWARD_CLOSE]
+    );
+}
+
+#[tokio::test]
+async fn class1_connection_close_reports_a_refused_session_without_panicking() {
+    let mut adapter = FakeAdapter::start().await;
+    let hub = Class1SocketHub::bind(0).await.expect("the hub binds");
+
+    let connection = Class1Connection::open_with_hub(config_for(&adapter, 0x5555), hub.handle())
+        .await
+        .expect("the connection opens");
+    assert_eq!(hub.registered_connection_count(), 1);
+
+    // The target has gone away on TCP — powered down, or unreachable —
+    // so the close cannot register the session it needs.
+    adapter.stop_accepting_sessions().await;
+
+    let error = connection
+        .close()
+        .await
+        .expect_err("a close that cannot reach the target is an error");
+    assert!(
+        matches!(error, EtherNetIpError::Io(_)),
+        "a refused connect should surface as an I/O error, got {error:?}"
+    );
+
+    // No ForwardClose was ever sent, and the connection still let go of its
+    // routing slot, so the caller can fall back on the target's watchdog.
+    assert_eq!(adapter.received_services().await, vec![FORWARD_OPEN]);
+    assert_eq!(hub.registered_connection_count(), 0);
+}
+
+#[tokio::test]
 async fn class1_connection_reads_objects_while_cyclic_data_flows() {
     let adapter = FakeAdapter::start().await;
 
@@ -431,19 +581,97 @@ async fn class1_connection_reads_objects_while_cyclic_data_flows() {
         .await
         .expect("the connection opens");
 
-    // The explicit session stays usable for the connection's lifetime —
-    // this is how a driver checks a coupler's settings without dropping
-    // its I/O connection.
-    let value = connection
-        .session_mut()
+    // Explicit work mid-run gets a session of its own — this is how a
+    // driver checks a target's settings without touching its I/O
+    // connection, which is UDP and knows nothing about the TCP side.
+    let mut session = DirectSession::connect(adapter.tcp_address)
+        .await
+        .expect("a session registers beside the connection");
+    let value = session
         .get_attribute_single(0x64, 0x01, 0x0B)
         .await
         .expect("the attribute reads");
     assert_eq!(value, vec![0x08]);
+    session.close().await.expect("the session unregisters");
+
+    connection
+        .send_output(&[0x00])
+        .await
+        .expect("the output datagram sends");
+    let frame = connection
+        .receive_input(Duration::from_secs(5))
+        .await
+        .expect("the receive succeeds")
+        .expect("cyclic data still flows");
+    assert_eq!(frame.connection_id, GRANTED_T2O_ID);
 
     assert_eq!(
         adapter.received_services().await,
         vec![FORWARD_OPEN, GET_ATTRIBUTE_SINGLE]
+    );
+}
+
+#[tokio::test]
+async fn class1_connection_opens_and_closes_over_a_caller_supplied_session() {
+    let adapter = FakeAdapter::start().await;
+    let hub = Class1SocketHub::bind(0).await.expect("the hub binds");
+
+    // One session carries a settings check, the ForwardOpen, a readback,
+    // and the ForwardClose — the shape a driver's connect and shutdown
+    // steps take when they have explicit work of their own to do.
+    let mut session = DirectSession::connect(adapter.tcp_address)
+        .await
+        .expect("the session registers");
+    session
+        .get_attribute_single(0x64, 0x01, 0x0B)
+        .await
+        .expect("the settings check reads");
+
+    let mut connection =
+        Class1Connection::open_over(&mut session, config_for(&adapter, 0x6666), hub.handle())
+            .await
+            .expect("the connection opens over the caller's session");
+    assert_eq!(connection.o2t_connection_id(), GRANTED_O2T_ID);
+    assert_eq!(hub.registered_connection_count(), 1);
+
+    connection
+        .send_output(&[0x00])
+        .await
+        .expect("the output datagram sends");
+    connection
+        .receive_input(Duration::from_secs(5))
+        .await
+        .expect("the receive succeeds")
+        .expect("a frame arrives");
+
+    session
+        .get_attribute_single(0x64, 0x01, 0x0B)
+        .await
+        .expect("the readback reads");
+    connection
+        .close_over(&mut session)
+        .await
+        .expect("the connection closes over the caller's session");
+    assert_eq!(hub.registered_connection_count(), 0);
+
+    // The caller still owns the session and closes it when it is done.
+    assert_eq!(adapter.unregistered_session_count(), 0);
+    session.close().await.expect("the session unregisters");
+    assert!(wait_until(|| adapter.unregistered_session_count() == 1).await);
+
+    assert_eq!(
+        adapter.accepted_session_count(),
+        1,
+        "everything rode one session"
+    );
+    assert_eq!(
+        adapter.received_services().await,
+        vec![
+            GET_ATTRIBUTE_SINGLE,
+            FORWARD_OPEN,
+            GET_ATTRIBUTE_SINGLE,
+            FORWARD_CLOSE
+        ]
     );
 }
 
