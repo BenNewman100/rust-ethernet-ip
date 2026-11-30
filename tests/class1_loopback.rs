@@ -386,6 +386,29 @@ async fn direct_session_sends_requests_without_an_unconnected_send_wrapper() {
 }
 
 #[tokio::test]
+async fn direct_session_registers_over_a_stream_the_caller_connected() {
+    // A caller that bounds or times the TCP connect on its own connects the
+    // stream itself, then hands it over for the RegisterSession exchange.
+    let adapter = FakeAdapter::start().await;
+    let stream = TcpStream::connect(adapter.tcp_address)
+        .await
+        .expect("the TCP connect succeeds");
+
+    let mut session = DirectSession::from_stream(stream)
+        .await
+        .expect("the session registers over the caller's stream");
+    assert_eq!(session.session_handle(), SESSION_HANDLE);
+
+    let value = session
+        .get_attribute_single(0x64, 0x01, 0x0B)
+        .await
+        .expect("the attribute reads");
+    assert_eq!(value, vec![0x08]);
+
+    session.close().await.expect("the session unregisters");
+}
+
+#[tokio::test]
 async fn direct_session_maps_a_refused_service_to_a_typed_status_error() {
     let adapter = FakeAdapter::start().await;
 

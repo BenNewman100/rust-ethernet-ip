@@ -277,6 +277,21 @@ impl DirectSession {
     /// not arrive in time, or the target refuses the registration.
     pub async fn connect(address: SocketAddr) -> Result<Self> {
         let stream = TcpStream::connect(address).await?;
+        Self::from_stream(stream).await
+    }
+
+    /// Registers a session over a TCP stream the caller already connected.
+    ///
+    /// [`connect`](Self::connect) is the usual entry point. This one is for
+    /// a caller that needs the TCP connect and the RegisterSession exchange
+    /// as separate steps: to bound each on its own, or to tell which of the
+    /// two stalled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stream cannot be configured, the reply does
+    /// not arrive in time, or the target refuses the registration.
+    pub async fn from_stream(stream: TcpStream) -> Result<Self> {
         stream.set_nodelay(true)?;
 
         let mut session = Self {
